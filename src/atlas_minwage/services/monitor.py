@@ -7,7 +7,9 @@ import threading
 import httpx
 from bs4 import BeautifulSoup
 
-from atlas_minwage.services.parser import parse_page 
+from atlas_minwage.database.compliance_db import record_check
+from atlas_minwage.services import evaluation, ingest
+from atlas_minwage.services.parser import parse_page
 from atlas_minwage.database.snapshot_db import latest_snapshot, save_snapshot
 
 logger = logging.getLogger("uvicorn.error")
@@ -75,4 +77,14 @@ def check_source(source: str, url: str) -> dict:
 
 def check_all_sources() -> list[dict]:
     with _lock:
-        return [check_source(source, url) for source, url in SOURCES.items()]
+        results = []
+        for source, url in SOURCES.items():
+            result = check_source(source, url)
+            record_check(source, result.get("error"))
+            results.append(result)
+        # Run even when nothing changed: picks up unfinished work, rules that became
+        # effective today, and sources that have gone stale.
+        ingest.process_pending()
+        evaluation.reevaluate_due()
+        evaluation.run(trigger="scheduled")
+        return results

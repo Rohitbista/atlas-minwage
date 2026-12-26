@@ -6,15 +6,15 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI
 
 from atlas_minwage.config.settings import INTERVAL_MINUTES
-from atlas_minwage.database import db
+from atlas_minwage.database import compliance_db, db
 from atlas_minwage.services.monitor import check_all_sources
 
-from .routes import snapshots
-
+from .routes import compliance, proposals, snapshots
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db()
+    compliance_db.init_compliance_db()
     scheduler = BackgroundScheduler(timezone="UTC")
     scheduler.add_job(
         check_all_sources,
@@ -40,11 +40,9 @@ def check_now():
     """Run a check immediately instead of waiting for the schedule."""
     return check_all_sources()
 
-app.include_router(
-    snapshots.router,
-    prefix="/api/v1/snapshots",
-    tags=["Snapshots"],
-)
+app.include_router(snapshots.router, prefix="/api/v1/snapshots", tags=["Snapshots"])
+app.include_router(proposals.router, prefix="/api/v1/proposals", tags=["Proposals"])
+app.include_router(compliance.router, prefix="/api/v1", tags=["Compliance"])
 
 def main():
     host = "0.0.0.0"
