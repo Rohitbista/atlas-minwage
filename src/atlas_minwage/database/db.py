@@ -1,7 +1,6 @@
 """SQLite storage for page snapshots."""
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timezone
 from pathlib import Path
 
 DB_PATH = Path(__file__).resolve().parents[3] / "data" / "atlas.db"
@@ -27,20 +26,6 @@ def init_db() -> None:
                 raw_html TEXT NOT NULL
             )"""
         )
-
-
-def latest_snapshot(source: str) -> sqlite3.Row | None:
-    with closing(_connect()) as conn:
-        return conn.execute(
-            "SELECT * FROM snapshots WHERE source = ? ORDER BY id DESC LIMIT 1",
-            (source,),
-        ).fetchone()
-
-
-def save_snapshot(source: str, url: str, content_hash: str, text: str, raw_html: str) -> None:
-    with closing(_connect()) as conn, conn:
-        conn.execute(
-            "INSERT INTO snapshots (source, url, fetched_at, content_hash, text, raw_html) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (source, url, datetime.now(timezone.utc).isoformat(), content_hash, text, raw_html),
-        )
+        columns = [row["name"] for row in conn.execute("PRAGMA table_info(snapshots)")]
+        if "data" not in columns:
+            conn.execute("ALTER TABLE snapshots ADD COLUMN data TEXT")

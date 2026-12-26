@@ -7,7 +7,8 @@ import threading
 import httpx
 from bs4 import BeautifulSoup
 
-from atlas_minwage.database import db
+from atlas_minwage.services.parser import parse_page 
+from atlas_minwage.database.snapshot_db import latest_snapshot, save_snapshot
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -47,13 +48,19 @@ def check_source(source: str, url: str) -> dict:
         return {"source": source, "status": "failed", "error": str(error)}
 
     content_hash = hashlib.sha256(text.encode()).hexdigest()
-    previous = db.latest_snapshot(source)
+    previous = latest_snapshot(source)
 
     if previous and previous["content_hash"] == content_hash:
         logger.info("[%s] remains unchanged", source)
         return {"source": source, "status": "unchanged"}
 
-    db.save_snapshot(source, url, content_hash, text, html)
+    try:
+        data = parse_page(text)
+    except ValueError as error:
+        logger.error("[%s] could not parse page: %s", source, error)
+        data = {"parse_error": str(error)}
+
+    save_snapshot(source, url, content_hash, text, html, data)
 
     if previous is None:
         logger.info("[%s] first snapshot saved", source)
