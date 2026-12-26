@@ -33,9 +33,9 @@ app = FastAPI(title="Atlas", lifespan=lifespan)
 
 @app.get("/")
 async def root():
-    return {"message": "Atlas is up and running"}
+    return {"message": "Atlas minwage is up and running"}
 
-@app.post("/check")
+@app.post("/live-check")
 def check_now():
     """Run a check immediately instead of waiting for the schedule."""
     return check_all_sources()

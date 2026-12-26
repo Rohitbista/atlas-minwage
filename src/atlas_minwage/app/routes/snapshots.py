@@ -25,12 +25,3 @@ def source_latest(source: Source):
     if snapshot is None:
         raise HTTPException(status_code=404, detail="No snapshot saved yet")
     return snapshot
-
-# @router.get("/latest")
-# def latest_snapshot():
-#     return snapshots.get_latest()
-
-
-# @router.get("")
-# def snapshot_history():
-#     return snapshots.get_history()
