@@ -1,11 +1,14 @@
 """Pure, deterministic compliance logic. No database, no network, no clock."""
 from datetime import date
-from decimal import Decimal, ROUND_HALF_UP, ROUND_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP, ROUND_UP
 
 # Which approved rule sets apply to each work location.
 JURISDICTIONS = {"Federal Territory": ["federal"], "Bellwether": ["federal", "bellwether"]}
 WEEKS_PER_YEAR = 52
 CENT = Decimal("0.01")
+# Stored with every result, so a past decision can be reproduced after the employee record changes.
+INPUT_KEYS = ("work_country", "work_state", "pay_basis", "hourly_rate", "annual_salary",
+              "weekly_hours", "currency", "status", "coverage", "start_date")
 
 def jurisdictions_for(employee: dict) -> list[str]:
     if employee.get("work_country") != "Asteria":
@@ -17,12 +20,21 @@ def rule_on(rules: list[dict], jurisdiction: str, day: str) -> dict | None:
     valid = [r for r in rules if r["jurisdiction"] == jurisdiction and r["effective_date"] <= day]
     return max(valid, key=lambda r: (r["effective_date"], r["version"]), default=None)
 
+def _positive(value) -> Decimal | None:
+    """Anything that is not a finite number above zero counts as missing."""
+    try:
+        number = Decimal(value)
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return number if number.is_finite() and number > 0 else None
+
 def _hourly_wage(employee: dict) -> Decimal | None:
-    hours = Decimal(employee["weekly_hours"]) if employee.get("weekly_hours") else None
-    if employee.get("pay_basis") == "Hourly" and employee.get("hourly_rate"):
-        return Decimal(employee["hourly_rate"])
-    if employee.get("pay_basis") == "Annual Salary" and employee.get("annual_salary") and hours and hours > 0:
-        return Decimal(employee["annual_salary"]) / (hours * WEEKS_PER_YEAR)
+    if employee.get("pay_basis") == "Hourly":
+        return _positive(employee.get("hourly_rate"))
+    if employee.get("pay_basis") == "Annual Salary":
+        salary, hours = _positive(employee.get("annual_salary")), _positive(employee.get("weekly_hours"))
+        if salary and hours:
+            return salary / (hours * WEEKS_PER_YEAR)
     return None
 
 def _money(value: Decimal, rounding=ROUND_HALF_UP) -> str:
@@ -47,7 +59,7 @@ def evaluate(employee: dict, rules: list[dict], pending: list[dict], day: date,
         for p in pending:
             if p["source"] != name:
                 continue
-            if p["change_type"] in ("unparsed", "foreign_jurisdiction"):
+            if p["change_type"] in ("unparsed", "foreign_jurisdiction", "llm_escalation"):
                 review.append(f"proposal {p['id']} from {name} could not be interpreted")
             elif (p["amount"] and p["effective_date"] <= day_iso
                   and (current is None or (p["effective_date"] >= current["effective_date"]
@@ -73,7 +85,7 @@ def evaluate(employee: dict, rules: list[dict], pending: list[dict], day: date,
         below = gap > 0
         # Shortfalls round up, so a real underpayment never shows as 0.00.
         shortfall = gap if below else None
-        trace.append(f"wage {_money(wage)} vs highest approved minimum {controlling['amount']} "
+        trace.append(f"wage {_money(wage, ROUND_DOWN)} vs highest approved minimum {controlling['amount']} "
                      f"({controlling['jurisdiction']} v{controlling['version']}); equal counts as compliant")
 
     if missing:
@@ -86,12 +98,12 @@ def evaluate(employee: dict, rules: list[dict], pending: list[dict], day: date,
     if below and decision != "NON_COMPLIANT":
         trace.append("below the approved minimum: shortfall shown is provisional")
 
-    hours = employee.get("weekly_hours")
+    hours = _positive(employee.get("weekly_hours"))
     return {
         "employee_id": employee["employee_id"],
         "evaluation_date": day_iso,
         "work_jurisdiction": employee.get("work_state"),
-        "actual_hourly_wage": _money(wage) if wage is not None else None,
+        "actual_hourly_wage": _money(wage, ROUND_DOWN) if wage is not None else None,
         "currency": employee.get("currency"),
         "candidate_rules": candidates,
         "controlling_minimum": controlling and controlling["amount"],
@@ -100,8 +112,9 @@ def evaluate(employee: dict, rules: list[dict], pending: list[dict], day: date,
         "decision": decision,
         "below_approved_minimum": below,
         "hourly_shortfall": _money(shortfall, ROUND_UP) if shortfall else None,
-        "weekly_underpayment": _money(shortfall * Decimal(hours), ROUND_UP) if shortfall and hours else None,
+        "weekly_underpayment": _money(shortfall * hours, ROUND_UP) if shortfall and hours else None,
         "source_url": controlling and controlling["source_url"],
         "evidence": controlling and controlling["evidence"],
         "trace": trace,
+        "inputs": {key: employee.get(key) for key in INPUT_KEYS},
     }

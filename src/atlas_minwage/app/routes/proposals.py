@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from atlas_minwage.database import compliance_db as cdb
-from atlas_minwage.services import review
+from atlas_minwage.services import review, snapshots
 
 router = APIRouter()
 
@@ -13,6 +13,8 @@ class Status(str, Enum):
     REVIEW_REQUIRED = "REVIEW_REQUIRED"
     APPROVED = "APPROVED"
     REJECTED = "REJECTED"
+    SUPERSEDED = "SUPERSEDED"
+    WITHDRAWN = "WITHDRAWN"
 
 
 class Decision(BaseModel):
@@ -30,6 +32,7 @@ def get_proposal(proposal_id: int):
     proposal = cdb.get_proposal(proposal_id)
     if proposal is None:
         raise HTTPException(status_code=404, detail="No such proposal")
+    proposal["diff"] = snapshots.get_diff(proposal["snapshot_id"])
     return proposal
 
 

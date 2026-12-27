@@ -1,14 +1,15 @@
 """Fetch each source, compare with its last snapshot, and report the result."""
-import difflib
 import hashlib
 import logging
+import os
 import threading
+from pathlib import Path
 
 import httpx
 from bs4 import BeautifulSoup
 
 from atlas_minwage.database.compliance_db import record_check
-from atlas_minwage.services import evaluation, ingest
+from atlas_minwage.services import evaluation, ingest, snapshots
 from atlas_minwage.services.parser import parse_page
 from atlas_minwage.database.snapshot_db import latest_snapshot, save_snapshot
 
@@ -33,6 +34,10 @@ def extract_text(html: str) -> str:
 
 
 def fetch(url: str) -> str:
+    replay = os.environ.get("ATLAS_REPLAY_DIR")
+    if replay:  # read saved pages in place of the live sites
+        source = next(name for name, address in SOURCES.items() if address == url)
+        return (Path(replay) / f"{source}.html").read_text(encoding="utf-8")
     response = httpx.get(url, timeout=20, follow_redirects=True)
     response.raise_for_status()
     return response.text
@@ -45,7 +50,7 @@ def check_source(source: str, url: str) -> dict:
         # An error or empty page must not replace a good snapshot.
         if "per hour" not in " ".join(text.lower().split()):
             raise ValueError("expected wage content is missing from the page")
-    except (httpx.HTTPError, ValueError) as error:
+    except (httpx.HTTPError, ValueError, OSError) as error:
         logger.error("[%s] check failed: %s", source, error)
         return {"source": source, "status": "failed", "error": str(error)}
 
@@ -68,9 +73,7 @@ def check_source(source: str, url: str) -> dict:
         logger.info("[%s] first snapshot saved", source)
         return {"source": source, "status": "baseline"}
 
-    diff = "\n".join(
-        difflib.unified_diff(previous["text"].splitlines(), text.splitlines(), lineterm="", n=1)
-    )
+    diff = snapshots.diff_text(previous["text"], text)
     logger.info("[%s] CHANGE DETECTED\n%s", source, diff)
     return {"source": source, "status": "changed", "diff": diff}
 

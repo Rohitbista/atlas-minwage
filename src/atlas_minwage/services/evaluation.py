@@ -11,7 +11,6 @@ from atlas_minwage.database import compliance_db as cdb
 from atlas_minwage.database import db
 from atlas_minwage.services import engine
 
-STALE_AFTER = timedelta(hours=24)
 _lock = threading.RLock()
 
 # Only what the decision needs: names, contacts, IDs and bank tokens are never stored.
@@ -56,7 +55,7 @@ def import_employees(path: Path | None = None) -> int:
 def _stale_sources(day: date) -> tuple:
     if day != today():
         return ()
-    cutoff = (datetime.now(timezone.utc) - STALE_AFTER).isoformat()
+    cutoff = f"{day.isoformat()}T00:00:00+00:00"  # rates change daily, at 00:00 UTC
     fresh = {r["source"] for r in cdb.query("SELECT * FROM source_health")
              if r["last_success_at"] and r["last_success_at"] >= cutoff}
     return tuple(s for s in ("federal", "bellwether") if s not in fresh)
@@ -83,7 +82,11 @@ def run(day: date | None = None, trigger: str = "manual", jurisdiction: str | No
         pending = cdb.get_proposals("REVIEW_REQUIRED")
         stale = _stale_sources(day)
         results = []
+        # A past date is re-run with the pay data recorded for it, not with today's.
+        recorded = {r["employee_id"]: r["inputs"] for r in latest_results(day)
+                    if "inputs" in r} if day < today() else {}
         for employee in cdb.query("SELECT * FROM employees ORDER BY employee_id"):
+            employee |= recorded.get(employee["employee_id"], {})
             if jurisdiction and jurisdiction not in engine.jurisdictions_for(employee):
                 continue
             result = engine.evaluate(employee, rules, pending, day, stale)
@@ -105,21 +108,24 @@ def run(day: date | None = None, trigger: str = "manual", jurisdiction: str | No
             results.append(result | {"evaluated_at": at})
         return results
 
+def reevaluate_from(effective_date: str, trigger: str, jurisdiction: str) -> None:
+    """Today, plus any earlier evaluated date that a retroactive change touches."""
+    with _lock:
+        days = {r["evaluation_date"] for r in cdb.query(
+            "SELECT DISTINCT evaluation_date FROM evaluations WHERE evaluation_date >= ?",
+            (effective_date,))} | {today().isoformat()}
+        for day in sorted(days):
+            run(date.fromisoformat(day), trigger, jurisdiction)
+
 def reevaluate_due() -> list[int]:
     """Re-evaluate for approved rules that are now effective and not yet applied."""
-    now_day = today()
     done = []
     with _lock:
         due = cdb.query(
-            "SELECT * FROM rules WHERE effective_date <= ? AND id NOT IN "
-            "(SELECT rule_id FROM rule_activations) ORDER BY id", (now_day.isoformat(),))
+            "SELECT * FROM active_rules WHERE effective_date <= ? AND id NOT IN "
+            "(SELECT rule_id FROM rule_activations) ORDER BY id", (today().isoformat(),))
         for rule in due:
-            # Today, plus any earlier evaluated date that a retroactive rule changes.
-            days = {r["evaluation_date"] for r in cdb.query(
-                "SELECT DISTINCT evaluation_date FROM evaluations WHERE evaluation_date >= ?",
-                (rule["effective_date"],))} | {now_day.isoformat()}
-            for day in sorted(days):
-                run(date.fromisoformat(day), f"rule:{rule['id']}", rule["jurisdiction"])
+            reevaluate_from(rule["effective_date"], f"rule:{rule['id']}", rule["jurisdiction"])
             with cdb.transaction() as conn:
                 cdb.insert(conn, "rule_activations", {"rule_id": rule["id"], "activated_at": cdb.now()})
             done.append(rule["id"])

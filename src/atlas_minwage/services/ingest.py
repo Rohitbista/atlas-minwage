@@ -1,4 +1,5 @@
-"""Turn saved snapshots into proposals. Rule-based only: no LLM, nothing auto-approved."""
+"""Turn saved snapshots into proposals. Rules decide first; an LLM gives a second opinion on
+the unclear cases. Nothing is auto-approved."""
 import hashlib
 import json
 import logging
@@ -6,7 +7,9 @@ import re
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
+from atlas_minwage.config.settings import LLM_MODEL
 from atlas_minwage.database import compliance_db as cdb
+from atlas_minwage.services import llm
 from atlas_minwage.services.parser import parse_page
 
 logger = logging.getLogger("uvicorn.error")
@@ -16,6 +19,8 @@ NOTICE_PREFIX = {"federal": "AFWA-", "bellwether": "BDL-"}
 RATE_SENTENCE = re.compile(
     r"(\d+\.\d{2}) AST per hour effective ([A-Z][a-z]+ \d{1,2}, \d{4})"
 )
+# A "rate is unchanged" correction that mentions any of these still needs a person.
+DATE_OR_RATE = re.compile(r"[A-Z][a-z]+ \d{1,2}, \d{4}|effective|\d+\.\d{2}\s*AST", re.IGNORECASE)
 
 
 def classify(source: str, notice: dict) -> dict:
@@ -32,7 +37,8 @@ def classify(source: str, notice: dict) -> dict:
         return done("proposed_not_law", "DISCOVERED")
     if status == "Informational only":
         return done("irrelevant", "DISCOVERED")
-    if "correction" in kind and "wage rate is unchanged" in notice["summary"].lower():
+    if ("correction" in kind and "wage rate is unchanged" in notice["summary"].lower()
+            and not DATE_OR_RATE.search(notice["summary"])):
         return done("non_rate_correction", "DISCOVERED")
     if "interpretive" in kind or "ruling" in kind:
         return done("interpretation", "REVIEW_REQUIRED")
@@ -60,7 +66,7 @@ def _candidates(source: str, page: dict):
         "identity": [card["amount"], card["effective_date"]],
         "change_type": "rate_change", "status": "REVIEW_REQUIRED",
         "amount": card["amount"], "effective_date": card["effective_date"],
-        "published_date": None, "evidence": evidence,
+        "published_date": page["rate_card"].get("published_date"), "evidence": evidence,
     }
     for notice in page["notices"]:
         yield {
@@ -73,23 +79,71 @@ def _candidates(source: str, page: dict):
         }
 
 
-def _save(conn, snapshot: dict, item: dict) -> bool:
-    source = snapshot["source"]
-    fingerprint = hashlib.sha256(json.dumps(item.pop("identity")).encode()).hexdigest()
-    previous = conn.execute(
+def _previous(conn, source: str, item: dict):
+    return conn.execute(
         "SELECT fingerprint FROM proposals WHERE source = ? AND origin = ? AND item_key = ? "
         "ORDER BY id DESC LIMIT 1", (source, item["origin"], item["item_key"])).fetchone()
-    if previous and previous["fingerprint"] == fingerprint:
+
+
+def _is_new(source: str, item: dict) -> bool:
+    with cdb.transaction() as conn:
+        previous = _previous(conn, source, item)
+    return not previous or previous["fingerprint"] != item["fingerprint"]
+
+
+def _second_opinion(item: dict) -> None:
+    """The LLM can send an item to review or suggest values. It can never lower a warning."""
+    unparsed = item["change_type"] == "unparsed"
+    set_aside = item["change_type"] in ("non_rate_correction", "irrelevant")
+    if not (unparsed or set_aside) or not llm.enabled():
+        return
+    try:
+        answer = llm.read_notice(item["evidence"])
+    except llm.LLMError as error:
+        logger.warning("LLM check failed for %s: %s", item["item_key"], error)
+        # A person looks at it. A set-aside item does not hold any evaluation.
+        item["status"] = "REVIEW_REQUIRED"
+        item["flags"] = ["LLM_CHECK_FAILED"]
+        item["llm"] = json.dumps({"model": LLM_MODEL, "error": str(error)})
+        return
+    item["llm"] = json.dumps(answer)
+    if set_aside:
+        if not answer["affects_wage_rule"]:
+            return
+        item["status"], item["change_type"] = "REVIEW_REQUIRED", "llm_escalation"
+    if answer["amount"]:
+        item["amount"], item["effective_date"] = answer["amount"], answer["effective_date"]
+        item["flags"] = ["LLM_EXTRACTED"]
+
+
+def _save(conn, snapshot: dict, item: dict) -> bool:
+    source = snapshot["source"]
+    previous = _previous(conn, source, item)
+    if previous and previous["fingerprint"] == item["fingerprint"]:
         return False  # same publication seen again
 
-    flags = ["REVISES_EARLIER_PUBLICATION"] if previous else []
+    flags = item.pop("flags", [])
+    if previous:
+        flags.append("REVISES_EARLIER_PUBLICATION")
+        # The source has replaced its earlier text, so the older proposal can no longer be approved.
+        waiting = conn.execute(
+            "SELECT id FROM proposals WHERE source = ? AND origin = ? AND item_key = ? "
+            "AND status = 'REVIEW_REQUIRED'", (source, item["origin"], item["item_key"])).fetchall()
+        for old in waiting:
+            conn.execute("UPDATE proposals SET status = 'SUPERSEDED' WHERE id = ?", (old["id"],))
+            cdb.insert(conn, "decisions", {
+                "proposal_id": old["id"], "action": "SUPERSEDED", "reviewer": "system",
+                "note": "the source published a newer version", "decided_at": cdb.now()})
+
     amount, effective = item["amount"], item["effective_date"]
     if amount:
         today = datetime.now(timezone.utc).date().isoformat()
-        rules = conn.execute("SELECT amount, effective_date FROM rules WHERE jurisdiction = ?",
-                             (source,)).fetchall()
-        if any(r["effective_date"] == effective and Decimal(r["amount"]) == Decimal(amount)
-               for r in rules):
+        current = conn.execute(
+            "SELECT amount FROM active_rules WHERE jurisdiction = ? AND effective_date = ? "
+            "ORDER BY version DESC LIMIT 1", (source, effective)).fetchone()
+        # Only the latest version counts: a return to an older value is a real change.
+        if (current and Decimal(current["amount"]) == Decimal(amount)
+                and "LLM_EXTRACTED" not in flags):
             item["status"], item["change_type"] = "DISCOVERED", "duplicate_of_approved_rule"
         if effective > today:
             flags.append("FUTURE_EFFECTIVE")
@@ -97,7 +151,7 @@ def _save(conn, snapshot: dict, item: dict) -> bool:
             flags.append("RETROACTIVE")
 
     cdb.insert(conn, "proposals", item | {
-        "source": source, "fingerprint": fingerprint, "currency": "AST" if amount else None,
+        "source": source, "currency": "AST" if amount else None,
         "unit": "hour" if amount else None, "source_url": snapshot["url"],
         "flags": json.dumps(flags), "snapshot_id": snapshot["id"], "created_at": cdb.now(),
     })
@@ -120,6 +174,14 @@ def process_pending() -> int:
                 "effective_date": None, "published_date": None,
                 "evidence": f"Extraction failed: {error}",
             }]
+        for item in items:
+            item["fingerprint"] = hashlib.sha256(
+                json.dumps(item.pop("identity")).encode()).hexdigest()
+        # Only new or changed items go on, so the LLM is not asked about the same notice daily.
+        items = [item for item in items if _is_new(snapshot["source"], item)]
+        for item in items:
+            if item["origin"] == "notice":
+                _second_opinion(item)  # outside the transaction: it is a network call
         with cdb.transaction() as conn:
             created += sum(_save(conn, snapshot, item) for item in items)
             cdb.insert(conn, "processed_snapshots", {

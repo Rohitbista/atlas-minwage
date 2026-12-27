@@ -25,3 +25,10 @@ def source_latest(source: Source):
     if snapshot is None:
         raise HTTPException(status_code=404, detail="No snapshot saved yet")
     return snapshot
+
+@router.get("/{snapshot_id}/diff")
+def snapshot_diff(snapshot_id: int):
+    diff = snapshots.get_diff(snapshot_id)
+    if diff is None:
+        raise HTTPException(status_code=404, detail="No such snapshot")
+    return diff
