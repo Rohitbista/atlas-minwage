@@ -1,9 +1,13 @@
 """SQLite storage for page snapshots."""
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parents[3] / "data" / "atlas.db"
+_DATA = Path(__file__).resolve().parents[3] / "data"
+# Replayed pages get their own database by default, so they never mix with real evidence.
+DB_PATH = Path(os.environ.get("ATLAS_DB")
+               or _DATA / ("replay.db" if os.environ.get("ATLAS_REPLAY_DIR") else "atlas.db"))
 
 
 def _connect() -> sqlite3.Connection:
