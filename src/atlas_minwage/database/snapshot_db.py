@@ -41,3 +41,11 @@ def all_snapshots() -> list[dict]:
             f"SELECT {_COLUMNS} FROM snapshots ORDER BY id DESC"
         ).fetchall()
     return [dict(row) for row in rows]
+
+def snapshot_with_previous(snapshot_id: int) -> tuple:
+    with closing(_connect()) as conn:
+        current = conn.execute("SELECT * FROM snapshots WHERE id = ?", (snapshot_id,)).fetchone()
+        previous = current and conn.execute(
+            "SELECT * FROM snapshots WHERE source = ? AND id < ? ORDER BY id DESC LIMIT 1",
+            (current["source"], snapshot_id)).fetchone()
+    return current, previous

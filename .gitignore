@@ -119,3 +119,6 @@ logs
 *~
 .DS_Store
 Thumbs.db
+
+# Excel dataset
+*.xlsx
