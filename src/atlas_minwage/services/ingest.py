@@ -19,6 +19,9 @@ NOTICE_PREFIX = {"federal": "AFWA-", "bellwether": "BDL-"}
 RATE_SENTENCE = re.compile(
     r"(\d+\.\d{2}) AST per hour effective ([A-Z][a-z]+ \d{1,2}, \d{4})"
 )
+# Every date and decimal figure a notice mentions, to spot notices that give more than one.
+ANY_DATE = re.compile(r"[A-Z][a-z]+ \d{1,2}, \d{4}")
+ANY_AMOUNT = re.compile(r"(?<![\d.])\d+\.\d{2}(?!\.?\d)")
 # A "rate is unchanged" correction that mentions any of these still needs a person.
 DATE_OR_RATE = re.compile(r"[A-Z][a-z]+ \d{1,2}, \d{4}|effective|\d+\.\d{2}\s*AST", re.IGNORECASE)
 
@@ -43,8 +46,12 @@ def classify(source: str, notice: dict) -> dict:
     if "interpretive" in kind or "ruling" in kind:
         return done("interpretation", "REVIEW_REQUIRED")
 
-    rates = RATE_SENTENCE.findall(notice["summary"])
-    if ("final" in kind or "correction" in kind) and len(rates) == 1:
+    summary = notice["summary"]
+    rates = RATE_SENTENCE.findall(summary)
+    # A second rate or date (an old value, a phase-in) makes it unclear which one applies.
+    single = (len(rates) == 1 and len(set(ANY_DATE.findall(summary))) == 1
+              and len(set(ANY_AMOUNT.findall(summary))) == 1)
+    if ("final" in kind or "correction" in kind) and single:
         amount, effective = rates[0]
         try:
             result["effective_date"] = datetime.strptime(effective, "%B %d, %Y").date().isoformat()
