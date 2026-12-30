@@ -25,23 +25,26 @@ All agencies, rates and employees are synthetic. Do not use this for real payrol
 
 ## Quick start
 
-Requires Python 3.10 or later.
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.13 or later. Run all commands from the project folder.
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -e . streamlit pandas pytest
+uv sync
+cp .env.example .env
 
 mkdir -p data
 cp /path/to/synthetic_employee_system_of_record.xlsx data/
+```
 
-uvicorn atlas_minwage.app.server:app --port 8000
+Start the backend:
+
+```bash
+uv run atlas-minwage
 ```
 
 In a second terminal, start the web interface:
 
 ```bash
-source .venv/bin/activate
-streamlit run frontend/streamlit_app.py
+uv run --env-file .env streamlit run frontend/streamlit_app.py
 ```
 
 Open <http://localhost:8501>. Interactive API docs are at <http://localhost:8000/docs>.
@@ -55,12 +58,11 @@ Set these in the environment or in a `.env` file.
 | Variable | Default | Purpose |
 |---|---|---|
 | `CHECK_INTERVAL_MINUTES` | `15` | How often the sources are fetched |
+| `ATLAS_API` | `http://localhost:8000` | Backend API address used by the Streamlit frontend |
 | `GROQ_API_KEY` | unset | Enables the optional LLM second reader |
 | `LLM_MODEL` | `openai/gpt-oss-20b` | Model used by the second reader |
 | `ATLAS_DB` | `data/atlas.db` | Database path. The dataset is read from the same folder |
 | `ATLAS_REPLAY_DIR` | unset | Read saved pages instead of the live sites. Uses `data/replay.db` unless `ATLAS_DB` is set |
-
-The web interface reads one variable from its shell environment: `ATLAS_API` (default `http://localhost:8000`), the address of the backend.
 
 Atlas works without an API key. Unclear notices then go to a person on the rules' judgement alone.
 
@@ -378,4 +380,4 @@ Today: `/sources/health` records the last success and consecutive failures. A so
 **Security**
 
 - No authentication. The reviewer name is free text.
-- `main()` in `server.py` binds to `0.0.0.0`. Use the `uvicorn` command above to stay on localhost.
+- `main()` in `server.py` binds to `0.0.0.0`. To stay on localhost, start the backend with `uv run uvicorn atlas_minwage.app.server:app --port 8000` instead.
