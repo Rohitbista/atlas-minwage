@@ -36,6 +36,8 @@ FLAGS = {
     "LLM_CHECK_FAILED": "The AI second check failed, so please read it yourself.",
 }
 
+JURISDICTIONS = {"federal": "Federal", "bellwether": "Bellwether"}
+
 st.set_page_config(page_title="Atlas minimum wage", page_icon="⚖️", layout="wide")
 st.markdown("""<style>
 h1, h2, h3 {color:#123c4a; letter-spacing:-.01em;}
@@ -69,16 +71,24 @@ def done(message):
     st.rerun()
 
 
-def table(rows, columns, empty):
+def table(rows, columns, empty, links=()):
     if not rows:
         st.info(empty)
         return
     frame = pd.DataFrame(rows).reindex(columns=list(columns)).rename(columns=columns)
-    st.dataframe(frame, hide_index=True)
+    st.dataframe(frame, hide_index=True,
+                 column_config={name: st.column_config.LinkColumn(name) for name in links})
 
 
 def today():
     return datetime.now(timezone.utc).date()
+
+
+def shortfall_status(result):
+    """A shortfall is only confirmed when the answer itself is "underpaid"."""
+    if not result["below_approved_minimum"]:
+        return None
+    return "Confirmed" if result["decision"] == "NON_COMPLIANT" else "Provisional"
 
 
 def line_changes(diff):
@@ -237,7 +247,12 @@ def review():
     st.info(CHANGES.get(p["change_type"], p["change_type"]))
     for flag in p["flags"]:
         st.warning(FLAGS.get(flag, flag))
-    a, b, c = st.columns(3)
+    jurisdiction = JURISDICTIONS[p["source"]]
+    if p["change_type"] == "foreign_jurisdiction":
+        jurisdiction = "Unclear"
+        st.caption(f"Published on the {JURISDICTIONS[p['source']]} website.")
+    j, a, b, c = st.columns(4)
+    j.metric("Jurisdiction", jurisdiction)
     a.metric("Hourly amount (AST)", p["amount"] or "None")
     b.metric("Starts on", p["effective_date"] or "Not stated")
     c.metric("Published", p["published_date"] or "Not stated")
@@ -278,8 +293,17 @@ def rules_page():
     rules = get("/api/v1/rules")
     table(rules, {"jurisdiction": "Jurisdiction", "version": "Version", "amount": "AST per hour",
                   "effective_date": "Starts on", "approved_at": "Approved (UTC)",
-                  "withdrawn_at": "Withdrawn (UTC)", "withdrawal_note": "Why withdrawn"},
-          "No rules yet. Approve a change first.")
+                  "withdrawn_at": "Withdrawn (UTC)", "withdrawal_note": "Why withdrawn",
+                  "source_url": "Source"},
+          "No rules yet. Approve a change first.", links=["Source"])
+    if rules:
+        st.subheader("Source and evidence")
+    for r in rules:
+        title = (f"{JURISDICTIONS[r['jurisdiction']]} v{r['version']}: {r['amount']} "
+                 f"from {r['effective_date']}")
+        with st.expander(title + (" (withdrawn)" if r["withdrawn_at"] else "")):
+            st.text(r["evidence"])
+            st.markdown(f"Source: <{r['source_url']}>")
     active = [r for r in rules if not r["withdrawn_at"]]
     if active:
         with st.expander("Withdraw a rule"):
@@ -313,12 +337,23 @@ def employees():
         st.info("No results for this date. Import employees, then run the check.")
         return
     picked = st.multiselect("Filter by answer", list(DECISIONS), format_func=lambda d: DECISIONS[d][0])
-    shown = [r | {"answer": DECISIONS[r["decision"]][0]} for r in results
-             if not picked or r["decision"] in picked]
+    shown = [r | {
+        "answer": DECISIONS[r["decision"]][0],
+        "shortfall_status": shortfall_status(r),
+        "minimum_from": JURISDICTIONS.get(r["controlling_jurisdiction"]),
+        "rule_version": r["controlling_rule_version"] and f"v{r['controlling_rule_version']}",
+        "calculated": r["evaluated_at"][:19].replace("T", " "),
+    } for r in results if not picked or r["decision"] in picked]
+    if any(r["shortfall_status"] == "Provisional" for r in shown):
+        st.warning("Some shortfalls are provisional: those employees are below an approved minimum, "
+                   "but their answer is not final yet.")
     table(shown, {"employee_id": "Employee", "work_jurisdiction": "Location", "answer": "Answer",
-                  "actual_hourly_wage": "Hourly pay", "controlling_minimum": "Minimum",
-                  "hourly_shortfall": "Short per hour", "weekly_underpayment": "Short per week"},
-          "No employee has that answer.")
+                  "currency": "Currency", "actual_hourly_wage": "Hourly pay",
+                  "controlling_minimum": "Minimum", "hourly_shortfall": "Short per hour",
+                  "weekly_underpayment": "Short per week", "shortfall_status": "Shortfall is",
+                  "minimum_from": "Minimum set by", "rule_version": "Rule version",
+                  "source_url": "Source", "calculated": "Calculated (UTC)"},
+          "No employee has that answer.", links=["Source"])
     csv = api("GET", "/api/v1/evaluations", params={"day": day.isoformat(), "format": "csv"}).text
     st.download_button("Download all results (CSV)", csv, f"compliance-{day}.csv", "text/csv")
 
@@ -327,6 +362,17 @@ def employees():
         return
     r = st.selectbox("Employee", shown, format_func=lambda r: f"{r['employee_id']}: {r['answer']}")
     st.write(DECISIONS[r["decision"]][1])
+    if r["shortfall_status"] == "Provisional":
+        st.warning(f"Provisional shortfall: {r['hourly_shortfall']} {r['currency']} per hour below "
+                   "the approved minimum. It can change once the open issues below are resolved.")
+    elif r["shortfall_status"]:
+        st.error(f"Confirmed shortfall: {r['hourly_shortfall']} {r['currency']} per hour.")
+    if r["minimum_from"]:
+        st.write(f"Minimum used: {r['controlling_minimum']} AST per hour, {r['minimum_from']} rule "
+                 f"{r['rule_version']}. Calculated {r['calculated']} UTC.")
+        st.markdown(f"Source: <{r['source_url']}>")
+    else:
+        st.write(f"No approved minimum applied. Calculated {r['calculated']} UTC.")
     for line in r["trace"]:
         st.text("• " + line)
     st.write("Rules considered")
